@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+dist/
+.venv/
+uv.lock
+exports/
+# Live lab credentials/inventory — use the .example templates
+.olav/workspace/netops/collector/config/nornir/defaults.yaml
+.olav/workspace/netops/collector/config/nornir/hosts.yaml
