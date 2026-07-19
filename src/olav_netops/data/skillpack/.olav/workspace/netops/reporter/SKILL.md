@@ -26,6 +26,7 @@ dynamic_context:
 - path: ./references/troubleshoot_layered_l1_to_l4.guide.yaml
 - path: ./references/topology_query.guide.yaml
 - path: ./references/schema_introspection_via_describe_table.guide.yaml
+- path: ./references/discover_routing_config_via_sql.guide.yaml
 metadata:
   category: network-operations
   intents:
@@ -38,7 +39,7 @@ metadata:
   network_isolation: 'true'
   deterministic_synthesis_grader: true   # dev_docs/97: zero-LLM grader (recursive deep-agent, wired via create_deep_agent middleware=)
   type: agent
-  version: 1.1.0
+  version: 1.2.0
 name: reporter
 scripts:
 - description: Phase 0a schema discovery — columns + types + 2 sample rows per table
@@ -53,6 +54,10 @@ scripts:
     — reports added/removed rows per table; use snapshot_id_2='latest' for current
   file: diff_snapshots.py
   name: diff_snapshots
+- description: Read a change-plan document from REAL disk (read_file only sees the
+    agent's virtual FS). No path arg → lists exports/change_plans/.
+  file: read_change_plan.py
+  name: read_change_plan
 static_context_mode: on_intent
 subagents:
 - path: ../simulator/SKILL.md
@@ -93,6 +98,30 @@ For config-layer evaluation (BGP compat, reachability), delegate via `task("sim"
 |---|---|
 | "investigate / why / 故障 / audit / deep research" | Workflow D — Investigation Report |
 | "blast radius / what if X fails / decommission" | Mode C — Blast Radius |
+| "pre-check / light-verify the change plan at <path>" | Mode V — Plan Pre-check |
+
+## Mode V — Plan Pre-check (lightweight verification)
+
+Bounded sanity check of a drafted change plan against CURRENT state —
+the fast tier before Batfish formal verification. Budget: ≤4 SQL/evidence
+queries + 1 blast-radius call. Return your verdict TEXT directly (no
+report file).
+
+1. Read the plan — NOT with `read_file` (it cannot see files on disk):
+   `execute_skill_script(skill_name="reporter",
+   script_name="read_change_plan.py", args={"path": "<the plan path from
+   the prompt>"})` — extract: devices, interfaces, IPs/subnets, protocol/AS.
+2. Verify against state (ONE query each, only what the plan claims):
+   - devices exist in `netops.devices`
+   - target interface exists and its current IP/status doesn't conflict
+     (`netops.v_show_interfaces_auto`)
+   - proposed subnet not already in use
+3. `inspect_blast_radius(remove_devices=[<the device the plan protects
+   or removes>])` — the impact number the plan should be citing.
+4. Verdict — one of:
+   - `PRE-CHECK PASS` + 3-5 evidence bullets (include the blast-radius count)
+   - `PRE-CHECK CONCERNS` + what conflicts (wrong interface, IP in use,
+     device not found, plan cites no/wrong impact number)
 
 ## Write mechanics (always ON)
 
@@ -126,6 +155,25 @@ Rules: read before write · one append per step · truncate tables at 20 rows ·
 same filename throughout · no duplicate `#` headers · final synthesis also append.
 
 ## Workflow D — Investigation
+
+### Evidence budget — the network-engineer's stopping rule
+
+An investigation is bounded, not open-ended. A network engineer gathers the
+few pieces of evidence the question actually needs, forms the verdict, and
+writes it up — they do NOT keep querying "just in case". Do the same:
+
+- **Budget: ≤ ~8 evidence queries total.** The question drives the scope, not
+  the schema. Ask: *what would prove or disprove this?* Gather exactly that.
+- **DONE signal:** the moment you can state the verdict with evidence, **stop
+  querying and write the Synthesis (Phase 5).** More queries past that point
+  are timeout, not rigor — small local models die here by cross-checking
+  something they already answered.
+- **Never re-run a query you've already run** (Batfish/SQL are deterministic;
+  the answer won't change). If sim/`task` already answered the config-layer
+  question, do NOT re-derive it in SQL — cite sim's verdict and move on.
+- **Routing config** (OSPF process / EIGRP AS / BGP ASN): get it with ONE
+  `regexp_extract` per the `discover_routing_config_via_sql` guide. NEVER
+  `SELECT raw_output` / `substr(raw_output…)` — that floods context and loops.
 
 **Phase 0**: `olav_recall_memory` for this investigation type. Then collect
 snapshot context, device inventory, and topology. Consult your injected
@@ -181,6 +229,11 @@ _Generated <YYYY-MM-DD>; data sources: execute_sql + query_evidence + sim_
 5. Every finding cites device + value + source view — no fabricated facts
 6. **STOP after `task("sim")` returns** — don't re-verify sim's config-layer ground truth
 7. One report file per request — read-only mode, no CLI on devices
+8. **Respect the evidence budget (≤ ~8 queries).** When you can state the
+   verdict, write the Synthesis and STOP. Do not gather more "to be sure".
+9. **Never `SELECT raw_output` / `substr(raw_output…)`** — use `regexp_extract`
+   or `query_evidence` for config text. Whole-config dumps flood context and
+   cause the loop-until-timeout failure.
 
 ## Mode C — Blast Radius
 

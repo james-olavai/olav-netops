@@ -101,6 +101,16 @@ def batfish_capability(
     import duckdb
     from olav.core.config import MAIN_DB_PATH
 
+    # Coerce the ``devices`` arg at the boundary (small models pass a regex
+    # string like ".*" meaning "all", or a single hostname as a bare string —
+    # feeding a str straight to DuckDB params raises "Prepared parameters can
+    # only be passed as a list or a dictionary"). Wildcard/empty = discovery
+    # (check ALL devices); a bare hostname string becomes a one-item list.
+    if isinstance(devices, str):
+        devices = None if devices.strip() in ("", "*", ".*", "all", "%") else [devices]
+    elif devices is not None and not isinstance(devices, list):
+        devices = list(devices)
+
     try:
         with duckdb.connect(str(MAIN_DB_PATH), read_only=True) as conn:
             if devices:
@@ -144,8 +154,21 @@ def batfish_capability(
     cap_only = {h: d["capability"] for h, d in per_device.items()}
     summary = _classify_capability(cap_only)
 
-    return {
+    # Live pre-check: is a Batfish service actually reachable? This is the
+    # cheap "call first" tool, so it is the right place to catch a missing
+    # Batfish early and hand the user the fix, instead of letting the first
+    # batfish_q fail deep. (software-understands-human)
+    from olav_netops.core.sim.batfish_q import (
+        _batfish_endpoint,
+        _batfish_reachable,
+        batfish_setup_hint,
+    )
+    _host, _port, _ = _batfish_endpoint()
+    reachable = _batfish_reachable(_host, _port)
+
+    result = {
         "status": "ok",
+        "batfish_reachable": reachable,
         "per_device": per_device,
         "summary": summary,
         "unsupported_devices": unsupported,
@@ -154,3 +177,6 @@ def batfish_capability(
         "device_count": len(per_device),
         "snapshot_id": snapshot_id,
     }
+    if not reachable:
+        result["setup_hint"] = batfish_setup_hint(_host, _port)
+    return result

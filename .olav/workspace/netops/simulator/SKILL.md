@@ -26,13 +26,17 @@ metadata:
   - acl_search
   network_isolation: 'true'
   type: agent
-  version: 5.1.0
+  version: 5.2.0
 name: simulator
 scripts:
 - description: Pre-flight check — which in-scope devices can Batfish parse? Call FIRST
     before batfish_q for mixed/unfamiliar vendor scope.
   file: batfish_capability.py
   name: batfish_capability
+- description: Read a change-plan document (exports/change_plans/*.md or any path)
+    so it can be validated. No path arg → lists available plans.
+  file: read_change_plan.py
+  name: read_change_plan
 thinking_mode: disabled
 tools:
 - batfish_q
@@ -55,6 +59,7 @@ tell the caller to dispatch the right peer.
 | Tool | Use |
 |---|---|
 | `batfish_capability(devices, snapshot_id)` | Pre-flight vendor support check — call FIRST for unfamiliar scope. Consult your capability catalog for FULL/PARTIAL/NONE/EMPTY interpretation. |
+| `read_change_plan(path)` | Load a change-plan document the caller referenced by path. No path → lists available plans under exports/change_plans/. |
 | `batfish_q(snapshot_id, question, q_args, reference_snapshot)` | Generic question runner. Question names and arg schemas are in your question catalog. |
 | `format_and_export(data, filename, format='md', subdir='sim_reports')` | Persist Markdown chunk. Optional — skip if caller will cite your return text verbatim. |
 
@@ -62,10 +67,22 @@ tell the caller to dispatch the right peer.
 
 ```
 0  Parse caller prompt → extract scope (devices), snapshot_id, intent
-   If snapshot_id absent → return error asking caller to provide it
+   Caller referenced a change-plan FILE (a path or plan name)?
+   → read_change_plan(path=...) first; derive the checks (devices,
+     protocols, expected outcomes) from its content
+   snapshot_id absent → OMIT it; batfish_q defaults to the latest snapshot
+   that actually has device configs (no need to hunt for an id)
 
-0a Call batfish_capability first for any unfamiliar or mixed-vendor scope
-   Consult your capability catalog guide for how to interpret the result
+0a Call batfish_capability first (always — it is the cheap pre-check).
+   • batfish_reachable == False → Batfish is not running. Do NOT keep trying
+     queries. Relay the `setup_hint` verbatim and stop — it tells the user to
+     deploy Batfish via the **services** agent (which owns containers:
+     `olav --agent services "deploy the batfish/allinone container …"`) or to
+     point OLAV at a remote Batfish via the admin agent. Expected on a fresh
+     machine, not an error to retry.
+   • reachable → consult your capability catalog guide to interpret summary
+     (FULL/PARTIAL/NONE). NONE → skip sim (e.g. an EIGRP-only network: Batfish
+     models EIGRP poorly — say so rather than returning empty rows).
 
 1  Pick Batfish question(s) — consult your question catalog guide
    Decide q_args from prompt + scope

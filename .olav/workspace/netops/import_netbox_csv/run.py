@@ -190,16 +190,31 @@ class NetboxClient:
     needed by /import_netbox_csv --write.  Stdlib urllib only to
     avoid adding a runtime dependency on `requests`."""
 
-    def __init__(self, endpoint: str, token: str) -> None:
-        self.endpoint = endpoint.rstrip("/")
+    def __init__(self, endpoint: str, token: str, timeout: float = 30.0) -> None:
+        self.timeout = timeout
+        # This client's paths already carry the ``/api`` prefix
+        # (``/api/dcim/…``). services.yaml registers NetBox with an ``/api``
+        # endpoint (the convention OLAV's own service_call expects), so a bare
+        # concat double-prefixes to ``/api/api/dcim/…`` → 404. Strip a trailing
+        # ``/api`` so both endpoint conventions (with or without) resolve.
+        ep = endpoint.rstrip("/")
+        if ep.endswith("/api"):
+            ep = ep[:-4]
+        self.endpoint = ep
         self.token = token
 
     def _request(self, method: str, path: str,
                  data: dict | None = None) -> tuple[int, dict | None]:
         url = f"{self.endpoint}{path}"
         body = None
+        # NetBox 4.5+ issues HMAC-peppered v2 tokens (``nbt_<key>.<secret>``)
+        # that authenticate via ``Authorization: Bearer …``; the classic
+        # 40-hex tokens (≤4.4) use ``Authorization: Token …``. Sending the
+        # wrong scheme returns 403 "Invalid v1 token". Pick by token shape so
+        # the same client works against both eras.
+        scheme = "Bearer" if self.token.startswith("nbt_") else "Token"
         headers = {
-            "Authorization": f"Token {self.token}",
+            "Authorization": f"{scheme} {self.token}",
             "Accept": "application/json",
         }
         if data is not None:
@@ -207,7 +222,7 @@ class NetboxClient:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=body, method=method, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 payload = resp.read()
                 return resp.status, json.loads(payload) if payload else None
         except urllib.error.HTTPError as exc:
@@ -216,6 +231,13 @@ class NetboxClient:
             except Exception:
                 err_body = {"detail": str(exc)}
             return exc.code, err_body
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            # A slow/unreachable NetBox (socket timeout, conn reset) must not
+            # crash the whole batch — record it as a per-row failure so the
+            # remaining rows still import and the report shows what stalled.
+            # (NetBox under first-boot load routinely blows a tight timeout.)
+            reason = getattr(exc, "reason", None) or exc
+            return 0, {"detail": f"request failed: {reason}"}
 
     def lookup_or_create(
         self,
@@ -297,9 +319,13 @@ def _push_row(client: NetboxClient, row: dict) -> tuple[str, list[str]]:
     """
     notes: list[str] = []
     site = row["site"].strip()
+    # Look up slug-bearing resources by SLUG, not name: NetBox enforces
+    # uniqueness on the slug (case-insensitive), so a name lookup misses a
+    # case variant ("6S1" vs "6s1") and the subsequent create then collides on
+    # the slug → 400 "already exists". Slug lookup makes it truly idempotent.
     site_id, st = client.lookup_or_create(
         "sites",
-        lookup_query={"name": site},
+        lookup_query={"slug": _slugify(site)},
         create_payload={"name": site, "slug": _slugify(site)},
     )
     notes.append(f"site '{site}': {st}")
@@ -309,7 +335,7 @@ def _push_row(client: NetboxClient, row: dict) -> tuple[str, list[str]]:
     manu = row["manufacturer"].strip()
     manu_id, st = client.lookup_or_create(
         "manufacturers",
-        lookup_query={"name": manu},
+        lookup_query={"slug": _slugify(manu)},
         create_payload={"name": manu, "slug": _slugify(manu)},
     )
     notes.append(f"manufacturer '{manu}': {st}")
@@ -333,7 +359,7 @@ def _push_row(client: NetboxClient, row: dict) -> tuple[str, list[str]]:
     role = row["device_role"].strip()
     role_id, st = client.lookup_or_create(
         "device-roles",
-        lookup_query={"name": role},
+        lookup_query={"slug": _slugify(role)},
         create_payload={"name": role, "slug": _slugify(role)},
     )
     notes.append(f"device_role '{role}': {st}")
@@ -347,7 +373,7 @@ def _push_row(client: NetboxClient, row: dict) -> tuple[str, list[str]]:
     if plat:
         plat_id, st = client.lookup_or_create(
             "platforms",
-            lookup_query={"name": plat},
+            lookup_query={"slug": _slugify(plat)},
             create_payload={"name": plat, "slug": _slugify(plat)},
         )
         notes.append(f"platform '{plat}': {st}")
